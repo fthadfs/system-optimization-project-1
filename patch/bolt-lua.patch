@@ -1,0 +1,333 @@
+diff --git a/bolt/include/bolt/Core/LuaClassParams.inc b/bolt/include/bolt/Core/LuaClassParams.inc
+new file mode 100644
+index 0000000..8a7ba35
+--- /dev/null
++++ b/bolt/include/bolt/Core/LuaClassParams.inc
+@@ -0,0 +1,10 @@
++// Included once per local scope. Class flags for this glibc x86-64 build only.
++    struct Spec { uint8_t Tag; uint16_t Mask; bool Invert; };
++    const Spec Classes[] = {
++      {'a',0x400,false},{'d',0x800,false},{'A',0x400,true},
++      {'w',8,false},{'s',0x2000,false},{'p',4,false},{'P',4,true},
++      {'D',0x800,true},{'W',8,true},{'S',0x2000,true},
++      {'c',2,false},{'C',2,true},{'g',0x8000,false},{'G',0x8000,true},
++      {'l',0x200,false},{'L',0x200,true},{'u',0x100,false},{'U',0x100,true},
++      {'x',0x1000,false},{'X',0x1000,true},{'z',16,false},{'Z',16,true}
++    };
+diff --git a/bolt/lib/Core/BinaryEmitter.cpp b/bolt/lib/Core/BinaryEmitter.cpp
+index 72f1e37..2c3c8c6 100644
+--- a/bolt/lib/Core/BinaryEmitter.cpp
++++ b/bolt/lib/Core/BinaryEmitter.cpp
+@@ -207,6 +207,22 @@ void BinaryEmitter::emitAll(StringRef OrgSecPrefix) {
+   BC.getTextSection()->setAlignment(Align(BC.AlignText));
+ 
+   emitFunctions();
++  // The selector references this private symbol only in the audited ELF.
++  if (BC.isELF()) {
++    if (auto *Map = BC.Ctx->lookupSymbol(".LboltLuaClassMap");
++        Map && Map->isUndefined()) {
++      Streamer.switchSection(BC.MOFI->getReadOnlySection());
++      Streamer.emitValueToAlignment(Align(16));
++      Streamer.emitLabel(Map);
++#include "bolt/Core/LuaClassParams.inc"
++      uint32_t Params[256] = {};
++      for (auto R : Classes)
++        Params[R.Tag] = R.Mask | ((R.Invert ? 0u : uint32_t(R.Mask)) << 16);
++      for (uint32_t V : Params)
++        Streamer.emitIntValue(V,4);
++    }
++  }
++
+ 
+   if (opts::UpdateDebugSections) {
+     emitDebugLineInfoForOriginalFunctions();
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index 3d77ff1..c7b050d 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -1,3 +1,8 @@
++#include "bolt/Core/BinaryFunction.h"
++#include "llvm/MC/MCDisassembler/MCDisassembler.h"
++#include "llvm/Support/SHA256.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/ADT/StringExtras.h"
+ //===- bolt/Rewrite/BinaryPassManager.cpp - Binary-level pass manager -----===//
+ //
+ // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+@@ -368,7 +373,276 @@ Error BinaryFunctionPassManager::runPasses() {
+   return Error::success();
+ }
+ 
++static cl::opt<bool> LuaAlpha("lua-gmatch-selector-first", cl::Hidden, cl::init(false),
++    cl::desc("Experiment: specialize 22 exact class patterns in the profiled Lua iterator"),
++    cl::cat(opts::BoltCategory));
++static cl::opt<bool> LuaShared("lua-scan-shared", cl::Hidden, cl::init(false),
++    cl::desc("Use one parameterized scan for all 22 class patterns"),
++    cl::cat(opts::BoltCategory));
++
++static cl::opt<bool> LuaShapeFirst("lua-shape-first",cl::Hidden,cl::init(false),
++    cl::desc("Check '%' and '+' before decoding the class"),cl::cat(opts::BoltCategory));
++static cl::opt<bool> LuaMiddleFirst("lua-middle-first",cl::Hidden,cl::init(false),
++    cl::desc("Decode the class first, then verify '%' and '+'"),cl::cat(opts::BoltCategory));
++
++static cl::opt<unsigned> LuaMinText("lua-min-text",cl::Hidden,cl::init(0),
++    cl::desc("Bypass selection below this input length (bytes)"),cl::cat(opts::BoltCategory));
++static cl::opt<bool> LuaTagRange("lua-tag-range",cl::Hidden,cl::init(false),
++    cl::desc("Reject tags outside ASCII letters before the exact tag chain"),cl::cat(opts::BoltCategory));
++static cl::opt<bool> LuaClassMap("lua-class-map",cl::Hidden,cl::init(false),
++    cl::desc("Index a read-only table by the exact class byte"),cl::cat(opts::BoltCategory));
++static void specializeGmatch(BinaryContext &BC) {
++  if ((LuaShapeFirst && LuaMiddleFirst) ||
++      ((LuaShapeFirst || LuaMiddleFirst) && !LuaShared))
++    report_fatal_error("choose only one order with shared scanning");
++  if (LuaMinText > 127 || ((LuaMinText || LuaTagRange) && !LuaShapeFirst))
++    report_fatal_error("expected a shape-first scan and a threshold <=127");
++  if (LuaClassMap && ((!LuaShapeFirst && !LuaMiddleFirst) || LuaTagRange || LuaMinText))
++    report_fatal_error("class map requires one explicit order without range or length rules");
++  using Block = BinaryBasicBlock;
++  auto skip = [&](StringRef Why) {
++    BC.outs() << "LUA-ALPHA skipped: " << Why << "\n";
++  };
++  // This is a measurement prototype. Reject ALL other builds until their
++  // MatchState layout, ABI and live registers have been independently checked.
++  auto Input = MemoryBuffer::getFile(BC.getFilename());
++  if (!Input || !BC.isX86() || !BC.HasRelocations)
++    return skip("input or architecture");
++  auto Digest = SHA256::hash(arrayRefFromStringRef((*Input)->getBuffer()));
++  if (toHex(Digest, true) != "5808b66d1af8a748a1e061917cd39518c0668e00e96fe08cd0322b21a6a36e1b")
++    return skip("unverified build");
++  const auto *Table = BC.getPLTBinaryDataByName("__ctype_b_loc");
++  if (!Table) return skip("ctype table");
++  for (auto &Entry : BC.getBinaryFunctions()) {
++    auto &BF = Entry.second;
++    if (!BF.hasName("gmatch_aux/1")) continue;
++    if (!BF.hasCFG() || !BF.isSimple() || !BF.hasValidProfile() ||
++        BF.hasJumpTables() || BF.hasEHRanges())
++      return skip("CFG or profile");
++    // Locate the direct match call. Its not-found edge increments src.
++    Block *Head = nullptr;
++    for (Block &BB : BF)
++      for (const MCInst &I : BB) {
++        if (!BC.MIB->isCall(I)) continue;
++        auto *Sym = BC.MIB->getTargetSymbol(I);
++        auto *F = Sym ? BC.getFunctionForSymbol(Sym) : nullptr;
++        if (F && F->hasName("match/1")) {
++          if (Head) return skip("ambiguous match");
++          Head = &BB;
++        }
++      }
++    if (!Head || Head->pred_size()!=2 || Head->succ_size()!=2 ||
++        !Head->getKnownExecutionCount())
++      return skip("no hot match loop");
++    Block *Next = Head->getConditionalSuccessor(true);
++    Block *Found = Head->getConditionalSuccessor(false);
++    if (Next->succ_size()!=2 || !Next->isSuccessor(Head) ||
++        Found->succ_size()!=2 || !Found->isSuccessor(Next))
++      return skip("unexpected continuations");
++    Block *End = Next->getConditionalSuccessor(true);
++    Block *Pre = nullptr;
++    for (auto *P : Head->predecessors()) if (P!=Next) Pre=P;
++    if (!Pre || Pre->succ_size()!=1 || End==Head || !End->succ_empty() ||
++        !Pre->getKnownExecutionCount())
++      return skip("unexpected entry");
++    BC.outs() << "LUA-ALPHA " << BF.getPrintName() << " original match block "
++              << format_hex(BF.getAddress()+Head->getOffset(),8)
++              << " executions " << Head->getKnownExecutionCount() << "\n";
++
++    if (LuaClassMap && BC.Ctx->lookupSymbol(".LboltLuaClassMap")) return skip("duplicate class map");
++    // Construct machine instructions from short local x86 templates. All
++    // inter-block destinations and the PLT call are symbolic BOLT operands.
++    std::vector<std::unique_ptr<Block>> Blocks;
++    auto make = [&]() {
++      Blocks.push_back(BF.createBasicBlock());
++      Blocks.back()->setExecutionCount(0); // no pattern-value profile
++      return Blocks.back().get();
++    };
++    auto emit = [&](auto *B, std::initializer_list<uint8_t> Bytes) {
++      ArrayRef<uint8_t> Code(Bytes);
++      while (!Code.empty()) {
++        MCInst I;
++        uint64_t Size = 0;
++        if (BC.DisAsm->getInstruction(I,Size,Code,0,nulls()) !=
++            MCDisassembler::Success || !Size)
++          report_fatal_error("invalid Lua scan template");
++        if constexpr (std::is_same_v<decltype(B),Block *>) B->addInstruction(std::move(I));
++        else B->push_back(std::move(I));
++        Code=Code.drop_front(Size);
++      }
++    };
++    auto branch = [&](Block *B, uint8_t CC, Block *Taken, Block *Other) {
++      emit(B,{CC,0});
++      BC.MIB->replaceBranchTarget(B->back(),Taken->getLabel(),BC.Ctx.get());
++      B->addSuccessor(Taken);
++      B->addSuccessor(Other);
++    };
++    auto jump = [&](Block *B,Block *Dest) {
++      MCInst J;
++      BC.MIB->createUncondBranch(J,Dest->getLabel(),BC.Ctx.get());
++      B->addInstruction(std::move(J));
++      B->addSuccessor(Dest);
++    };
++    // Retain the original creator and the prologue of gmatch_aux.
++    auto &First=*BF.begin();
++    if (First.succ_size()!=2 || !First.isSuccessor(Pre) || !First.isSuccessor(End))
++      return skip("iterator prologue");
++    BinaryFunction *Creator=nullptr;
++    for (auto &Item:BC.getBinaryFunctions())
++      if (Item.second.hasName("gmatch/1")) Creator=&Item.second;
++    if (!Creator || !Creator->hasCFG() || !Creator->isSimple())
++      return skip("creator");
++    auto newBlock=[&]() {
++      auto *B=make();
++      B->setCFIState(Pre->getCFIState());
++      return B;
++    };
++    Block *Default=Pre;
++    // On entry to Pre, RAX holds gm and RBX holds src. Only dereference
++    // pattern bytes after p_end == p + 3. No changes to iterator storage.
++    auto *Gate=make();
++    Gate->setCFIState(Pre->getCFIState());
++    Gate->setExecutionCount(Pre->getKnownExecutionCount());
++    emit(Gate,{0x48,0x8b,0x48,0x08,  // mov 8(%rax),%rcx
++               0x48,0x8d,0x51,0x03,  // lea 3(%rcx),%rdx
++               0x48,0x3b,0x50,0x28}); // cmp 40(%rax),%rdx
++    Block *Test=make();
++    Test->setCFIState(Pre->getCFIState());
++    branch(Gate,0x75,Default,Test);
++    emit(Test,{0x8b,0x09});              // matched length; Lua trailing NUL
++    // Identical selector order for both experiments; retain S's first five.
++    // glibc x86-64 bit layout. 0x10 is unused and represents NUL locally.
++#include "bolt/Core/LuaClassParams.inc"
++    auto addScan = [&](Spec Rule, bool Shared) -> Block * {
++      const bool Zero=Rule.Mask==16;
++      uint8_t Accept=Shared ? 0x74 : (Zero!=Rule.Invert ? 0x74 : 0x75);
++      auto check=[&](Block *B) {
++        if (Shared) {
++          // EDX is the input byte. Add a synthetic NUL flag without
++          // touching the system table. R15D=mask, R13D=desired bits.
++          emit(B,{0x44,0x0f,0xb7,0x0c,0x51,  // movzwl (%rcx,%rdx,2),%r9d
++                  0x85,0xd2,0x45,0x0f,0x44,0xca, // test; cmovz %r10d,%r9d
++                  0x45,0x21,0xf9,0x45,0x39,0xe9}); // and; cmp
++        } else if (Zero) emit(B,{0x85,0xd2});
++        else {
++          const uint8_t Byte=Rule.Mask>255;
++          const uint8_t Mask=uint8_t(Rule.Mask>>(8*Byte));
++          emit(B,{0xf6,0x44,0x51,Byte,Mask});
++        }
++      };
++      Block *Init=make();
++      Block *Seek=make(), *Class=make(), *Advance=make(), *Start=make();
++      Block *Run=make(), *More=make();
++      for (Block *B : {Init,Seek,Class,Advance,Start,Run,More})
++        B->setCFIState(Pre->getCFIState());
++      emit(Init,{0x49,0x89,0xc4,0x49,0x89,0xc6,0x49,0x83,0xc6,0x18});
++      // Fetch the current thread's classification table once per iterator call.
++      emit(Init,{0x41,0xc6,0x44,0x24,0x3c,0}); // level = 0
++      MCInst Call;
++      BC.MIB->createCall(Call,Table->getSymbol(),BC.Ctx.get());
++      Init->addInstruction(std::move(Call));
++      emit(Init,{0x48,0x8b,0x08,              // mov (%rax),%rcx
++                 0x4d,0x8b,0x44,0x24,0x20}); // mov gm->ms.src_end,%r8
++      if (Shared)
++        emit(Init,{0x44,0x0f,0xb7,0x11,0x41,0x83,0xca,0x10}); // table[0] | 16
++      jump(Init,Seek);
++      emit(Seek,{0x4c,0x39,0xc3});             // cmp %r8,%rbx
++      branch(Seek,0x73,End,Class);
++      emit(Class,{0x0f,0xb6,0x13});
++      check(Class);
++      branch(Class,Accept,Start,Advance);
++      emit(Advance,{0x48,0xff,0xc3});          // inc %rbx
++      jump(Advance,Seek);
++      emit(Start,{0x48,0x89,0xd8});            // mov %rbx,%rax
++      jump(Start,Run);
++      emit(Run,{0x48,0xff,0xc0,0x4c,0x39,0xc0}); // inc %rax; cmp %r8,%rax
++      branch(Run,0x73,Found,More);
++      emit(More,{0x0f,0xb6,0x10});
++      check(More);
++      branch(More,Accept,Run,Found);             // original capture/lastmatch
++      return Init;
++    };
++    Block *Common=LuaShared ? addScan(Classes[0],true) : nullptr;
++    // ECX = three bytes plus the guaranteed NUL. Keep CH intact.
++    auto shape=[&](Block *B,Block *Good) {
++      emit(B,{0x89,0xca,                  // mov %ecx,%edx
++              0x81,0xe2,0xff,0,0xff,0,    // and $0x00ff00ff,%edx
++              0x81,0xfa,0x25,0,0x2b,0});  // cmp $0x002b0025,%edx
++      branch(B,0x75,Default,Good);
++    };
++    if (LuaShapeFirst) {
++      auto *Tags=newBlock();
++      shape(Test,Tags);
++      Test=Tags;
++      if (LuaTagRange) {
++        // Reject unsigned ((CH | 32) - 97) > 25. Keep CH for exact tests.
++        auto *Letters=newBlock();
++        emit(Test,{0x0f,0xb6,0xd5, 0x83,0xca,0x20, 0x83,0xea,0x61, 0x83,0xfa,0x19});
++        branch(Test,0x77,Default,Letters);
++        Test=Letters;
++      }
++    }
++    auto *Join=Common;
++    if (LuaMiddleFirst) {
++      Join=newBlock();
++      shape(Join,Common);
++    }
++    if (LuaClassMap) {
++      // Length is 3. ML preserves ECX for the subsequent shape check.
++      // Zero-extend the middle byte for a bounded 0..255 index.
++      auto *Map=BC.Ctx->getOrCreateSymbol(".LboltLuaClassMap");
++      emit(Test,{0x0f,0xb6,0xd5,                 // movzbl %ch,%edx
++                 0x48,0x8d,uint8_t(LuaMiddleFirst ? 0x35 : 0x0d),0,0,0,0});      // lea table(%rip),%rsi (ML) or %rcx (L)
++      if (!BC.MIB->replaceMemOperandDisp(Test->back(),Map,BC.Ctx.get()))
++        report_fatal_error("cannot reference class map");
++      emit(Test,{0x8b,0x14,uint8_t(LuaMiddleFirst ? 0x96 : 0x91),0x85,0xd2});    // load indexed entry and test
++      auto *Decode=newBlock();
++      branch(Test,0x74,Default,Decode);          // unrecognized => original Lua
++      emit(Decode,{0x44,0x0f,0xb7,0xfa,          // movzwl %dx,%r15d (mask)
++                   0x41,0x89,0xd5,               // mov %edx,%r13d
++                   0x41,0xc1,0xed,0x10});        // shr $16,%r13d (desired)
++      jump(Decode,Join);
++      BC.outs()<<"LUA-CLASS-MAP: 256 entries, 1024 bytes\n";
++    } else for (size_t I=0; I<std::size(Classes); ++I) {
++      const Spec R=Classes[I];
++      auto *Other=I+1==std::size(Classes) ? Default : newBlock();
++      auto *Dest=Common ? newBlock() : addScan(R,false);
++      if (Common) {
++        // R13 and R15 are saved in this exact build and redefined at Found.
++        const uint16_t Want=R.Invert ? 0 : R.Mask;
++        emit(Dest,{0x41,0xbf,uint8_t(R.Mask),uint8_t(R.Mask>>8),0,0,
++                   0x41,0xbd,uint8_t(Want),uint8_t(Want>>8),0,0});
++        jump(Dest,Join);
++      }
++      if (LuaShapeFirst || LuaMiddleFirst)
++        emit(Test,{0x80,0xfd,R.Tag}); // cmp $tag,%ch
++      else
++        emit(Test,{0x81,0xf9,0x25,R.Tag,0x2b,0});
++      branch(Test,0x74,Dest,Other);
++      Test=Other;
++    }
++    Block *EntryGate=Gate;
++    if (LuaMinText) {
++      // GMatchState.ms.src_end - ms.src_init, not the remaining suffix.
++      EntryGate=newBlock();
++      EntryGate->setExecutionCount(Pre->getKnownExecutionCount());
++      emit(EntryGate,{0x48,0x8b,0x50,0x20, 0x48,0x2b,0x50,0x18,
++                      0x48,0x83,0xfa,uint8_t(LuaMinText.getValue())});
++      branch(EntryGate,0x72,Default,Gate);
++    }
++    First.replaceSuccessor(Pre,EntryGate);
++    BF.insertBasicBlocks(&First,std::move(Blocks),true,false);
++    BF.fixBranches();
++    if (!BF.validateCFG() || !Creator->validateCFG())
++      report_fatal_error("invalid Lua iterator CFG");
++    BC.outs()<<"LUA-ALPHA changed: classes=22 loops="<<(Common?1:22)<<"\n";
++    return;
++  }
++  skip("iterator absent");
++}
++
+ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
++  if (LuaAlpha) specializeGmatch(BC);
+   BinaryFunctionPassManager Manager(BC);
+ 
+   if (BC.isAArch64())
